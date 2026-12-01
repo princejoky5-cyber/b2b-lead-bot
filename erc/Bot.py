@@ -12,20 +12,20 @@ import requests
 from bs4 import BeautifulSoup
 
 # ==========================================
-# ১. কনফিগারেশন (Environment Variable)
+# 1. Configuration (Environment Variables)
 # ==========================================
 BOT_TOKEN = (os.getenv("BOT_TOKEN") or "").strip()
 TELEGRAM_API_BASE = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
-DEFAULT_MODE = "real"  # "real" অথবা "all"
-DEFAULT_ROLE = "all"  # "all", "ceo", "founder", "marketing", "sales"
+DEFAULT_MODE = "real"  # "real" (Strict Real Only)
+DEFAULT_ROLE = "all"   # "all", "ceo", "founder", "marketing", "sales"
 DEFAULT_MIN_CONFIDENCE = 75
-WEEK_SECONDS = 7 * 24 * 60 * 60
 
-USER_PREFS = {}  # {chat_id: {"mode": ..., "role": ..., "history": [{"ts": ..., "domain": ..., "leads": ...}]}}
+USER_PREFS = {}  # {chat_id: {"mode": ..., "role": ...}}
+HTTP_SESSION = requests.Session()
 
 # ==========================================
-# ২. Render Web Service Health Check ও ৫ সেকেন্ড Keep-Alive
+# 2. Health Check Server & Keep-Alive Loop
 # ==========================================
 LAST_HEARTBEAT = time.time()
 
@@ -35,7 +35,7 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-type", "text/plain; charset=utf-8")
         self.end_headers()
-        self.wfile.write(b"B2B Lead Generation Bot is running!")
+        self.wfile.write(b"B2B Lead Generation Bot is active and running!")
 
     def log_message(self, format, *args):
         return
@@ -53,7 +53,7 @@ def start_health_server():
 
 
 def keep_alive_loop(interval_seconds=5):
-    """প্রতি ৫ সেকেন্ড পর পর ব্যাকগ্রাউন্ড হার্টবিট আপডেট রাখে"""
+    """Updates the background heartbeat timestamp every 5 seconds."""
     global LAST_HEARTBEAT
     while True:
         try:
@@ -64,33 +64,15 @@ def keep_alive_loop(interval_seconds=5):
 
 
 # ==========================================
-# ৩. ইউজার প্রেফারেন্স, সাপ্তাহিক হিস্ট্রি ও টেলিগ্রাম API হেল্পার
+# 3. User Preferences & Telegram API Helpers
 # ==========================================
 def get_user_pref(chat_id):
     if chat_id not in USER_PREFS:
         USER_PREFS[chat_id] = {
             "mode": DEFAULT_MODE,
             "role": DEFAULT_ROLE,
-            "history": [],
         }
     return USER_PREFS[chat_id]
-
-
-def prune_and_get_weekly_entries(pref):
-    cutoff = time.time() - WEEK_SECONDS
-    pref["history"] = [item for item in pref.get("history", []) if item.get("ts", 0) >= cutoff]
-    return pref["history"]
-
-
-def record_weekly_scan(pref, domain, lead_count):
-    prune_and_get_weekly_entries(pref)
-    pref["history"].append(
-        {
-            "ts": time.time(),
-            "domain": domain,
-            "leads": lead_count,
-        }
-    )
 
 
 def send_message(chat_id, text, parse_mode=None):
@@ -102,7 +84,7 @@ def send_message(chat_id, text, parse_mode=None):
     if parse_mode:
         payload["parse_mode"] = parse_mode
     try:
-        resp = requests.post(url, json=payload, timeout=20)
+        resp = HTTP_SESSION.post(url, json=payload, timeout=15)
         return resp.ok
     except Exception as e:
         print(f"[Telegram] send_message error: {e}")
@@ -115,7 +97,7 @@ def send_document(chat_id, file_path, caption=""):
         with open(file_path, "rb") as f:
             files = {"document": (os.path.basename(file_path), f, "text/csv")}
             data = {"chat_id": chat_id, "caption": caption[:1024]}
-            resp = requests.post(url, data=data, files=files, timeout=30)
+            resp = HTTP_SESSION.post(url, data=data, files=files, timeout=25)
             return resp.ok
     except Exception as e:
         print(f"[Telegram] send_document error: {e}")
@@ -123,7 +105,7 @@ def send_document(chat_id, file_path, caption=""):
 
 
 # ==========================================
-# ৪. ইনপুট পার্সিং, ক্লিনিং ও স্ট্রিক্ট লিড ফিল্টার
+# 4. Input Parsing, Cleaning & Strict Lead Filtering
 # ==========================================
 EMAIL_REGEX = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
 PHONE_REGEX = re.compile(r"(?:\+?\d[\d\s\-().]{7,}\d)")
@@ -158,7 +140,7 @@ JUNK_DOMAINS = (
 
 
 def parse_target_urls(raw_text):
-    """একসাথে একাধিক লাইন, কমা বা স্পেসে দেওয়া ওয়েবসাইট/ডোমেইনগুলো আলাদা করে"""
+    """Parses multiple websites/domains separated by newlines, commas, or spaces."""
     tokens = re.split(r"[\r\n,;]+", raw_text)
     urls = []
     seen = set()
@@ -167,7 +149,6 @@ def parse_target_urls(raw_text):
         part = token.strip()
         if not part:
             continue
-        # এক লাইনে একাধিক ডোমেইন থাকলে স্পেস দিয়েও আলাদা করা
         for sub in part.split():
             cleaned = sub.strip("<>\"'[]()")
             if not cleaned:
@@ -205,7 +186,6 @@ def clean_email_candidate(raw_email):
     text = re.sub(r"[\r\n\t\s]+", "", text).lower()
     text = text.strip("<>\"'`.,;:!?()[]{}/\\")
 
-    # প্রিফিক্সে লেগে থাকা অদ্ভুত শব্দ বা চিহ্ন আলাদা করা
     if "@" not in text:
         return ""
     local_part, domain_part = text.split("@", 1)
@@ -246,7 +226,7 @@ def guess_company_name(soup, domain):
     return base.replace("-", " ").replace("_", " ").title()
 
 
-def fetch_page(url, timeout=12):
+def fetch_page(url, timeout=8):
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -254,7 +234,7 @@ def fetch_page(url, timeout=12):
             "Chrome/124.0.0.0 Safari/537.36"
         )
     }
-    resp = requests.get(url, headers=headers, timeout=timeout, allow_redirects=True)
+    resp = HTTP_SESSION.get(url, headers=headers, timeout=timeout, allow_redirects=True)
     resp.raise_for_status()
     return resp.text
 
@@ -276,7 +256,7 @@ def scrape_single_website(target_url, role="all"):
     leads = []
     seen_emails = set()
 
-    html = fetch_page(target_url)
+    html = fetch_page(target_url, timeout=8)
     soup = BeautifulSoup(html, "html.parser")
     domain = extract_domain(target_url)
     company = guess_company_name(soup, domain)
@@ -290,7 +270,7 @@ def scrape_single_website(target_url, role="all"):
                 k in full_url.lower()
                 for k in ("contact", "about", "team", "leadership", "company", "careers")
             ):
-                if full_url not in pages_to_scan and len(pages_to_scan) < 5:
+                if full_url not in pages_to_scan and len(pages_to_scan) < 4:
                     pages_to_scan.append(full_url)
 
     found_emails = set()
@@ -298,7 +278,7 @@ def scrape_single_website(target_url, role="all"):
 
     for page_url in pages_to_scan:
         try:
-            page_html = html if page_url == target_url else fetch_page(page_url, timeout=8)
+            page_html = html if page_url == target_url else fetch_page(page_url, timeout=5)
         except Exception:
             continue
 
@@ -379,24 +359,8 @@ def create_csv_report(leads, label="batch"):
 
 
 # ==========================================
-# ৫. টেলিগ্রাম কমান্ড ও মেসেজ হ্যান্ডলার
+# 5. Telegram Command & Message Handler
 # ==========================================
-def format_weekly_summary(pref):
-    entries = prune_and_get_weekly_entries(pref)
-    total_projects = len(entries)
-    total_real_leads = sum(item.get("leads", 0) for item in entries)
-    recent_domains = list(dict.fromkeys(item.get("domain", "") for item in reversed(entries)))[:8]
-
-    lines = [
-        "📅 গত ৭ দিনের (সাপ্তাহিক) প্রজেক্ট রিপোর্ট:",
-        f"• মোট স্ক্যান করা প্রজেক্ট/ডোমেইন: {total_projects}",
-        f"• মোট আসল লিড সংগৃহীত: {total_real_leads}",
-    ]
-    if recent_domains:
-        lines.append("• সাম্প্রতিক প্রজেক্টসমূহ: " + ", ".join(recent_domains))
-    return "\n".join(lines)
-
-
 def handle_update(update):
     message = update.get("message") or update.get("edited_message")
     if not message:
@@ -413,38 +377,24 @@ def handle_update(update):
 
     if text.startswith("/start") or text.startswith("/help"):
         help_text = (
-            "🤖 B2B Lead Generation Bot (Strict Real Leads) চালু আছে!\n\n"
-            "একটি অথবা একসাথে নিচে নিচে অনেকগুলো ওয়েবসাইট/ডোমেইন পাঠান — "
-            "বট সবগুলো স্ক্যান করে শুধু আসল (Real) লিডের CSV রিপোর্ট পাঠাবে।\n\n"
-            "কমান্ডসমূহ:\n"
-            "• /week — গত ৭ দিনের প্রজেক্ট ও লিড সামারি দেখুন\n"
-            "• /resetweek — সাপ্তাহিক প্রজেক্ট কাউন্টার রিসেট করুন\n"
-            "• /mode real — শুধু আসল (Real) লিড ফিল্টার (ডিফল্ট)\n"
+            "🤖 B2B Lead Generation Bot (Strict Real Leads) is active!\n\n"
+            "Send one or multiple websites/domains (separated by newlines, commas, or spaces) — "
+            "the bot will scan them and generate a CSV report of verified real leads.\n\n"
+            "Available Commands:\n"
+            "• /mode real — Filter strictly for real scraped leads (Default)\n"
             "• /role all | /role ceo | /role founder | /role marketing | /role sales\n"
-            "• /status — বর্তমান সেটিংস ও সাপ্তাহিক স্ট্যাটাস দেখুন"
+            "• /status — View current settings and service heartbeat"
         )
         send_message(chat_id, help_text)
         return
 
-    if text.startswith("/week"):
-        send_message(chat_id, format_weekly_summary(pref))
-        return
-
-    if text.startswith("/resetweek"):
-        pref["history"] = []
-        send_message(chat_id, "✅ সাপ্তাহিক প্রজেক্ট হিস্ট্রি রিসেট করা হয়েছে।")
-        return
-
     if text.startswith("/status"):
         uptime_sec = int(time.time() - LAST_HEARTBEAT)
-        entries = prune_and_get_weekly_entries(pref)
-        total_real_leads = sum(item.get("leads", 0) for item in entries)
         status_text = (
-            "📊 বর্তমান স্ট্যাটাস:\n"
+            "📊 Current Status:\n"
             f"• Filter Mode: {pref['mode']} (Strict Real Only)\n"
             f"• Role Filter: {pref['role']}\n"
-            f"• এই সপ্তাহের প্রজেক্ট: {len(entries)}টি (মোট আসল লিড: {total_real_leads})\n"
-            f"• Keep-Alive Loop: সচল (প্রতি ৫ সেকেন্ড, last beat: {uptime_sec}s ago)"
+            f"• Keep-Alive Loop: Active (5s interval, last beat: {uptime_sec}s ago)"
         )
         send_message(chat_id, status_text)
         return
@@ -452,18 +402,10 @@ def handle_update(update):
     if text.startswith("/mode"):
         parts = text.split(maxsplit=1)
         if len(parts) < 2 or parts[1].strip().lower() not in ("real", "all"):
-            send_message(chat_id, "ব্যবহার: /mode real (শুধু আসল লিড)")
+            send_message(chat_id, "Usage: /mode real (Strict real leads only)")
             return
-        new_mode = parts[1].strip().lower()
-        if new_mode == "all":
-            pref["mode"] = "real"
-            send_message(
-                chat_id,
-                "⚠️ Strict Real-Only নীতি অনুযায়ী অনুমানভিত্তিক লিড বন্ধ রাখা হয়েছে। Mode: real",
-            )
-        else:
-            pref["mode"] = "real"
-            send_message(chat_id, "✅ Mode আপডেট হয়েছে: real (শুধু আসল লিড)")
+        pref["mode"] = "real"
+        send_message(chat_id, "✅ Mode updated: real (Strict real leads only)")
         return
 
     if text.startswith("/role"):
@@ -472,25 +414,25 @@ def handle_update(update):
         if len(parts) < 2 or parts[1].strip().lower() not in valid_roles:
             send_message(
                 chat_id,
-                "ব্যবহার: /role all | /role ceo | /role founder | /role marketing | /role sales",
+                "Usage: /role all | /role ceo | /role founder | /role marketing | /role sales",
             )
             return
         new_role = parts[1].strip().lower()
         pref["role"] = new_role
-        send_message(chat_id, f"✅ Role ফিল্টার আপডেট হয়েছে: {new_role}")
+        send_message(chat_id, f"✅ Role filter updated: {new_role}")
         return
 
     target_urls = parse_target_urls(text)
     if not target_urls:
         send_message(
             chat_id,
-            "⚠️ অনুগ্রহ করে একটি বা একাধিক সঠিক ওয়েবসাইট/ডোমেইন দিন (যেমন: stripe.com) অথবা /help লিখুন।",
+            "⚠️ Please enter one or more valid websites/domains (e.g., stripe.com) or type /help.",
         )
         return
 
     send_message(
         chat_id,
-        f"🔎 {len(target_urls)}টি প্রজেক্ট/ডোমেইন স্ক্যান করা হচ্ছে...\n"
+        f"🔎 Scanning {len(target_urls)} website(s)/domain(s)...\n"
         f"Mode: real (Strict) | Role: {pref['role']}",
     )
 
@@ -504,23 +446,22 @@ def handle_update(update):
             _, site_leads = scrape_single_website(target_url, role=pref["role"])
             scanned_domains.append(domain)
             all_leads.extend(site_leads)
-            record_weekly_scan(pref, domain, len(site_leads))
         except requests.RequestException as e:
             failed_domains.append(f"{domain} ({e})")
         except Exception as e:
             print(f"[ScrapeError:{domain}] {e}")
-            failed_domains.append(f"{domain} (ত্রুটি)")
+            failed_domains.append(f"{domain} (Error)")
 
         if idx < len(target_urls):
-            time.sleep(1)
+            time.sleep(0.5)
 
     if not all_leads:
         msg = (
-            f"❌ {len(target_urls)}টি ডোমেইন স্ক্যান করে বর্তমান ফিল্টার (real/{pref['role']}) "
-            f"অনুযায়ী কোনো আসল লিড পাওয়া যায়নি।"
+            f"❌ Scanned {len(target_urls)} domain(s), but no real leads matched "
+            f"your current filter (real/{pref['role']})."
         )
         if failed_domains:
-            msg += "\n\nঅ্যাক্সেস করা যায়নি:\n• " + "\n• ".join(failed_domains[:5])
+            msg += "\n\nCould not access:\n• " + "\n• ".join(failed_domains[:5])
         send_message(chat_id, msg)
         return
 
@@ -530,17 +471,17 @@ def handle_update(update):
         csv_path = create_csv_report(all_leads, label=label)
 
         summary_lines = [
-            f"✅ সম্পন্ন হয়েছে! স্ক্যানকৃত ডোমেইন: {len(scanned_domains)}/{len(target_urls)}",
-            f"মোট আসল (Real) লিড: {len(all_leads)} | Role: {pref['role']}\n",
+            f"✅ Completed! Scanned domains: {len(scanned_domains)}/{len(target_urls)}",
+            f"Total Real Leads Found: {len(all_leads)} | Role: {pref['role']}\n",
         ]
         for item in all_leads[:10]:
             summary_lines.append(
                 f"• [{item['Domain']}] {item['Role']} — {item['Email']} [{item['Source']}]"
             )
         if len(all_leads) > 10:
-            summary_lines.append(f"...এবং বাকি {len(all_leads) - 10}টি লিড CSV ফাইলে আছে।")
+            summary_lines.append(f"...and {len(all_leads) - 10} more leads included in the CSV file.")
         if failed_domains:
-            summary_lines.append("\n⚠️ স্কিপ করা ডোমেইন: " + ", ".join(failed_domains[:5]))
+            summary_lines.append("\n⚠️ Skipped domains: " + ", ".join(failed_domains[:5]))
 
         send_message(chat_id, "\n".join(summary_lines))
         caption_domain = scanned_domains[0] if len(scanned_domains) == 1 else f"{len(scanned_domains)} domains"
@@ -554,38 +495,38 @@ def handle_update(update):
 
 
 # ==========================================
-# ৬. মূল লুপ (ক্র্যাশ-প্রুফ Polling + ৫s Loop)
+# 6. Main Loop (Crash-Proof Polling + 5s Heartbeat)
 # ==========================================
 def run_bot():
     if not BOT_TOKEN:
-        print("❌ BOT_TOKEN সেট করা নেই। Render Environment Variable-এ BOT_TOKEN দিন।")
+        print("❌ BOT_TOKEN is missing. Please set BOT_TOKEN in your environment variables.")
         return
 
     start_health_server()
     keeper_thread = threading.Thread(target=keep_alive_loop, args=(5,), daemon=True)
     keeper_thread.start()
 
-    print("B2B Lead Generation Bot চালু হয়েছে...")
+    print("B2B Lead Generation Bot is running...")
     offset = None
 
     while True:
         try:
-            params = {"timeout": 25}
+            params = {"timeout": 20}
             if offset is not None:
                 params["offset"] = offset
 
-            resp = requests.get(
-                f"{TELEGRAM_API_BASE}/getUpdates", params=params, timeout=35
+            resp = HTTP_SESSION.get(
+                f"{TELEGRAM_API_BASE}/getUpdates", params=params, timeout=28
             )
             if not resp.ok:
                 print(f"[Polling] HTTP {resp.status_code}: {resp.text[:200]}")
-                time.sleep(5)
+                time.sleep(3)
                 continue
 
             data = resp.json()
             if not data.get("ok"):
                 print(f"[Polling] Telegram API not ok: {data}")
-                time.sleep(5)
+                time.sleep(3)
                 continue
 
             for update in data.get("result", []):
@@ -599,10 +540,10 @@ def run_bot():
 
         except requests.exceptions.RequestException as net_err:
             print(f"[NetworkError] {net_err}")
-            time.sleep(5)
+            time.sleep(3)
         except Exception as loop_err:
             print(f"[LoopError] {loop_err}")
-            time.sleep(5)
+            time.sleep(3)
 
 
 if __name__ == "__main__":
